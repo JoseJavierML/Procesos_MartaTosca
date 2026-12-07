@@ -26,19 +26,25 @@ export function deudasPendientes(registros, miembro) {
 }
 function describirDeudas(deudas, miembro, moneda) {
   const formato=new Intl.NumberFormat('es-ES',{style:'currency',currency:moneda||'EUR'});
-  return deudas.map(d=>d.deudor===miembro?`debes ${formato.format(d.importe/100)} a ${d.nombreAcreedor}`:`${d.nombreDeudor} te debe ${formato.format(d.importe/100)}`).join(' y ');
+  const partes=deudas.map(d=>d.deudor===miembro?`debes ${formato.format(d.importe/100)} a ${d.nombreAcreedor}`:`${d.nombreDeudor} te debe ${formato.format(d.importe/100)}`);
+  // «a, b y c» en lugar de «a y b y c» cuando hay tres o más saldos.
+  return new Intl.ListFormat('es',{style:'long',type:'conjunction'}).format(partes);
 }
 export function crearFinanzas(repositorio, hogares) {
   return {
     async consultar(id,email) {await hogares.consultar(id,email);return repositorio.operar(id,rs=>({movimientos:rs,saldos:saldos(rs)}),false);},
     async guardar(id,email,datos) {
       const hogar=await hogares.consultar(id,email);
-      return repositorio.operar(id,rs=>{
+      const propio=hogar.miembros.find(m=>m.propia);
+      return repositorio.operar(id,(rs,contexto)=>{
+        // Membresías releídas con el piso bloqueado: quien ya ha salido no puede aparecer en el gasto.
+        const vigente=m=>!contexto?.miembros||contexto.miembros.has(m.id);
+        if(contexto?.miembros&&!(propio&&vigente(propio))) throw new ErrorHogar('El piso no existe o no formas parte de él.',404);
         if(typeof datos.id!=='string'||!/^[0-9a-f-]{36}$/i.test(datos.id)) throw new ErrorHogar('Solicitud inválida.',400);
         const existente=rs.find(r=>r.id===datos.id);
         if(existente && datos.nuevo) return {guardado:true};
         if(existente?.tipo==='devolucion') throw new ErrorHogar('Las devoluciones no se editan.',400);
-        const miembro=id=>{const m=hogar.miembros.find(m=>m.id===id);if(!m) throw new ErrorHogar('Selecciona compañeros del piso.',400);return m;};
+        const miembro=id=>{const m=hogar.miembros.find(m=>m.id===id);if(!m||!vigente(m)) throw new ErrorHogar('Selecciona compañeros del piso.',400);return m;};
         const importe=centimos(datos.importe);
         let registro;
         if(datos.tipo==='devolucion') {
@@ -59,14 +65,13 @@ export function crearFinanzas(repositorio, hogares) {
       });
     },
     // Impide salir del piso con cuentas abiertas: después nadie podría saldarlas ni editar esos gastos.
-    async comprobarSalida(id,email) {
-      let hogar;
-      try {hogar=await hogares.consultar(id,email);}
-      catch(error) {if(error instanceof ErrorHogar&&error.status===404) return; throw error;}
-      const propio=hogar.miembros.find(m=>m.propia);
-      if(!propio) return;
-      const pendientes=await repositorio.operar(id,rs=>deudasPendientes(rs,propio.id),false);
-      if(pendientes.length) throw new ErrorHogar(`Antes de salir del piso salda tus cuentas: ${describirDeudas(pendientes,propio.id,hogar.moneda)}.`,409);
+    // La comprobación del saldo y la baja van en la misma transacción y con el mismo bloqueo del piso
+    // que usan las escrituras de gastos.
+    async abandonar(id,email) {
+      await hogares.abandonar(id,email,async ({miembro,moneda},transaccion)=>{
+        const pendientes=await repositorio.operar(id,rs=>deudasPendientes(rs,miembro),false,transaccion);
+        if(pendientes.length) throw new ErrorHogar(`Antes de salir del piso salda tus cuentas: ${describirDeudas(pendientes,miembro,moneda)}.`,409);
+      });
     },
     async eliminar(id,email,movimiento) {await hogares.consultar(id,email);return repositorio.operar(id,rs=>{const indice=rs.findIndex(r=>r.id===movimiento);if(indice<0) throw new ErrorHogar('El movimiento ya no existe.',404);rs.splice(indice,1);return {eliminado:true};});}
   };

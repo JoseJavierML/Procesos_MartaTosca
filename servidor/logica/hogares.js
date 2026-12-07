@@ -341,9 +341,10 @@ export function crearServicioHogares(repositorio, reloj = () => new Date()) {
         throw new ErrorHogar('Solo puedes comentar fotos de tareas completadas de tu piso.', 404);
       }
     },
-    async abandonar(id, email) {
+    // antesDeSalir se ejecuta en la misma operación que la baja, con el piso ya bloqueado.
+    async abandonar(id, email, antesDeSalir) {
       validarId(id);
-      const resultado = await repositorio.abandonar(id, email);
+      const resultado = await repositorio.abandonar(id, email, antesDeSalir);
       if (resultado === 'administrador') {
         throw new ErrorHogar('El piso necesita un administrador. Para salir, otro miembro debe asumir ese rol.', 409);
       }

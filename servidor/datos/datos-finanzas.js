@@ -13,21 +13,33 @@ export function crearRepositorioFinanzasMemoria() {
 }
 
 export function crearRepositorioFinanzasPostgres(conexion) {
+  // Con el piso bloqueado lee los movimientos y los miembros vigentes, de modo que una salida
+  // del piso no puede terminar a mitad de la operación.
+  async function ejecutar(cliente, id, accion, guardar) {
+    await cliente.query('SELECT id FROM public.hogares WHERE id=$1 FOR UPDATE', [id]);
+    const { rows } = await cliente.query('SELECT datos FROM public.movimientos_hogar WHERE hogar_id=$1 ORDER BY creado_en,id', [id]);
+    const { rows: miembros } = await cliente.query(
+      `SELECT m.id FROM public.membresias_hogar m JOIN public.usuarios u ON u.email=m.usuario_email
+       WHERE m.hogar_id=$1 AND u.estado='activo'`, [id]
+    );
+    const registros = rows.map(fila => fila.datos);
+    const resultado = await accion(registros, { miembros: new Set(miembros.map(m => m.id)) });
+    if (guardar) {
+      await cliente.query('DELETE FROM public.movimientos_hogar WHERE hogar_id=$1', [id]);
+      for (const registro of registros) {
+        await cliente.query('INSERT INTO public.movimientos_hogar (id,hogar_id,datos) VALUES ($1,$2,$3)', [registro.id, id, registro]);
+      }
+    }
+    return resultado;
+  }
   return {
-    async operar(id, accion, guardar = true) {
+    // Si se recibe una transacción ya abierta (por ejemplo, la de abandonar el piso), se trabaja dentro de ella.
+    async operar(id, accion, guardar = true, transaccion) {
+      if (transaccion) return ejecutar(transaccion, id, accion, guardar);
       const cliente = await conexion.connect();
       try {
         await cliente.query('BEGIN');
-        await cliente.query('SELECT id FROM public.hogares WHERE id=$1 FOR UPDATE', [id]);
-        const { rows } = await cliente.query('SELECT datos FROM public.movimientos_hogar WHERE hogar_id=$1 ORDER BY creado_en,id', [id]);
-        const registros = rows.map(fila => fila.datos);
-        const resultado = await accion(registros);
-        if (guardar) {
-          await cliente.query('DELETE FROM public.movimientos_hogar WHERE hogar_id=$1', [id]);
-          for (const registro of registros) {
-            await cliente.query('INSERT INTO public.movimientos_hogar (id,hogar_id,datos) VALUES ($1,$2,$3)', [registro.id, id, registro]);
-          }
-        }
+        const resultado = await ejecutar(cliente, id, accion, guardar);
         await cliente.query('COMMIT');
         return resultado;
       } catch (error) {
